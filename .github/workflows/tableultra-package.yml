@@ -1,0 +1,83 @@
+# Builds the WinUIEdit NuGet package (WinUI 3 variant) for TableUltra: win-x64 and win-arm64 in one package.
+# Same steps as Tools/Tool/PackageTool.cs (upstream), without the x86 and UWP builds.
+name: TableUltra package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ 'tableultra/**' ]
+    tags: [ 'v*-prerelease.tableultra.*' ]
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE_VERSION: 0.0.5-prerelease.tableultra.3
+
+jobs:
+  package:
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: nuget/setup-nuget@v2
+
+      - name: Restore
+        shell: pwsh
+        run: |
+          nuget restore WinUIEditor.sln
+          # WinUIEditor.vcxproj pins C++/WinRT 2.0.240405.15 (upstream a4ad9b2), packages.config still lists a newer one.
+          nuget install Microsoft.Windows.CppWinRT -Version 2.0.240405.15 -OutputDirectory packages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build native x64 and arm64
+        shell: pwsh
+        run: |
+          foreach ($p in 'x64', 'arm64') {
+            msbuild WinUIEditor.sln -r -t:WinUIEditor -m "-p:WinUIEditorUseWinUI3=true;Configuration=Release;Platform=$p"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Set version, drop x86 from the nuspec
+        shell: pwsh
+        run: |
+          $f = 'WinUIEditorCsWinRT/nuget/WinUIEditorWinUI3.nuspec'
+          $x = Get-Content $f | Where-Object { $_ -notmatch '\\Win32\\' }
+          $x = $x -replace '<version>[^<]*</version>', "<version>$env:PACKAGE_VERSION</version>"
+          Set-Content $f $x -Encoding utf8
+
+      - name: Build projection and pack
+        shell: pwsh
+        run: |
+          msbuild WinUIEditor.sln -r -t:WinUIEditorCsWinRT -m "-p:WinUIEditorUseWinUI3=true;Configuration=Release;Platform=Any CPU"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $n = Get-ChildItem WinUIEditorCsWinRT/nuget/*.nupkg
+          $n | Format-Table Name, Length
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead($n[0].FullName)
+          $z.Entries.FullName | Sort-Object
+          $names = $z.Entries.FullName; $z.Dispose()
+          foreach ($r in 'runtimes/win-x64/native/WinUIEditor.dll', 'runtimes/win-arm64/native/WinUIEditor.dll', 'LICENSE') {
+            if ($names -notcontains $r) { Write-Error "missing $r"; exit 1 }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinUIEdit.${{ env.PACKAGE_VERSION }}
+          path: WinUIEditorCsWinRT/nuget/*.nupkg
+          if-no-files-found: error
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" (Get-ChildItem WinUIEditorCsWinRT/nuget/*.nupkg).FullName --prerelease --title "$env:GITHUB_REF_NAME" --notes "WinUIEdit $env:PACKAGE_VERSION for TableUltra, win-x64 and win-arm64, unsigned."
