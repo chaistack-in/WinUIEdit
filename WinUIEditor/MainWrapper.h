@@ -44,6 +44,9 @@ namespace WinUIEditor
 		void Destroy() override;
 		void SetPositionRelative(Scintilla::Internal::PRectangle rc, Wrapper const &wrapper) override;
 
+		// Converts physical pixels relative to the text surface to physical pixels on the screen
+		bool ClientToScreen(Scintilla::Internal::PRectangle const &rc, RECT &screen);
+
 	private:
 		winrt::DUX::Input::Pointer _lastPointer{ nullptr };
 		winrt::DUX::UIElement _mouseCaptureElement{ nullptr };

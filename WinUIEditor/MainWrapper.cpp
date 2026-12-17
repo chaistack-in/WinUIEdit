@@ -177,4 +177,42 @@ namespace WinUIEditor
 	void MainWrapper::SetPositionRelative(Scintilla::Internal::PRectangle rc, Wrapper const &wrapper)
 	{
 	}
+
+	bool MainWrapper::ClientToScreen(Scintilla::Internal::PRectangle const &rc, RECT &screen)
+	{
+#ifdef WINUI3
+		if (!_mouseCaptureElement)
+		{
+			return false;
+		}
+		const auto xamlRoot{ _mouseCaptureElement.XamlRoot() };
+		if (!xamlRoot)
+		{
+			return false;
+		}
+
+		try
+		{
+			// _mouseCaptureElement is the element the text is drawn on. The offset includes the control's padding and border.
+			const auto scale{ LogicalDpi() / 96.f };
+			const auto local{ _mouseCaptureElement.TransformToVisual(nullptr).TransformBounds(winrt::Windows::Foundation::Rect{
+				static_cast<float>(rc.left) / scale,
+				static_cast<float>(rc.top) / scale,
+				static_cast<float>(rc.Width()) / scale,
+				static_cast<float>(rc.Height()) / scale }) };
+			const auto converted{ xamlRoot.CoordinateConverter().ConvertLocalToScreen(local) };
+			screen = { converted.X, converted.Y, converted.X + converted.Width, converted.Y + converted.Height };
+			return true;
+		}
+		catch (winrt::hresult_error const &)
+		{
+			// The element is being removed from the tree
+			return false;
+		}
+#else
+		// Todo: Implement for UWP
+		screen = { static_cast<LONG>(rc.left), static_cast<LONG>(rc.top), static_cast<LONG>(rc.right), static_cast<LONG>(rc.bottom) };
+		return true;
+#endif
+	}
 }

@@ -1851,17 +1851,29 @@ namespace Scintilla::Internal {
 			return TS_E_NOLOCK;
 		}
 
-		// Todo: Original note: What about offscreen positions? I really don't think this works here.
-		// Todo: Translate to screen. DPI?
-		const auto pr{ RectangleFromRange(Range{ AcpToDocPosition(acpStart), AcpToDocPosition(acpEnd) }, 0) };
-		prc->left = pr.left;
-		prc->top = pr.top;
-		prc->right = pr.right;
-		prc->bottom = pr.bottom;
+		const auto start{ LocationFromPosition(AcpToDocPosition(acpStart)) };
+		const auto end{ LocationFromPosition(AcpToDocPosition(acpEnd)) };
+		const auto visible{ GetTextRectangle() };
+		// If the range covers more than one display line, use the full width of the text area
+		const PRectangle range{ start.y == end.y
+			? PRectangle{ std::min(start.x, end.x), start.y, std::max(start.x, end.x), start.y + vs.lineHeight }
+			: PRectangle{ visible.left, std::min(start.y, end.y), visible.right, std::max(start.y, end.y) + vs.lineHeight } };
+		const PRectangle clipped{
+			std::max(range.left, visible.left),
+			std::max(range.top, visible.top),
+			std::min(range.right, visible.right),
+			std::min(range.bottom, visible.bottom) };
 
-		*pfClipped = 0; // Todo: Not sure what this needs to be
+		*pfClipped = !(clipped == range);
 
-		return S_OK;
+		if (clipped.left > clipped.right || clipped.top >= clipped.bottom)
+		{
+			// The documentation requires an empty rectangle for text that is not visible
+			*prc = {};
+			return S_OK;
+		}
+
+		return _mainWrapper->ClientToScreen(clipped, *prc) ? S_OK : TS_E_NOLAYOUT;
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::GetScreenExt(TsViewCookie vcView, RECT *prc)
@@ -1875,14 +1887,7 @@ namespace Scintilla::Internal {
 			return TS_E_NOLOCK;
 		}
 
-		// Todo: Translate to screen. DPI?
-		const auto pr{ GetTextRectangle() };
-		prc->left = pr.left;
-		prc->top = pr.top;
-		prc->right = pr.right;
-		prc->bottom = pr.bottom;
-
-		return S_OK;
+		return _mainWrapper->ClientToScreen(GetTextRectangle(), *prc) ? S_OK : E_FAIL;
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::OnEndComposition(ITfCompositionView *pComposition)
