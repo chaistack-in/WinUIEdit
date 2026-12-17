@@ -151,6 +151,8 @@ namespace Scintilla::Internal {
 
 		// IME composition. While one is open its edits are tentative. When it ends they are replaced by one edit.
 		bool _composing{ false };
+		// True while focus leaves the editor. During window close, asking XAML for screen coordinates then blocks
+		bool _focusLeaving{ false };
 		winrt::com_ptr<ITfCompositionView> _compositionView{ nullptr };
 		bool _imeEditActive{ false };
 		bool _imeEditChanged{ false };

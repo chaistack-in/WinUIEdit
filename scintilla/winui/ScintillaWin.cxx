@@ -1979,6 +1979,11 @@ namespace Scintilla::Internal {
 		{
 			return TS_E_NOLOCK;
 		}
+		if (_focusLeaving)
+		{
+			// See GetScreenExt
+			return TS_E_NOLAYOUT;
+		}
 
 		const auto start{ LocationFromPosition(AcpToDocPosition(acpStart)) };
 		const auto end{ LocationFromPosition(AcpToDocPosition(acpEnd)) };
@@ -2014,6 +2019,12 @@ namespace Scintilla::Internal {
 		if (_lock == NONE)
 		{
 			return TS_E_NOLOCK;
+		}
+		if (_focusLeaving)
+		{
+			// The IME asks for the layout while focus leaves. When the window is closing, XamlRoot.CoordinateConverter
+			// does not return, so the window never closes. Nothing is placed while focus leaves, so give no layout.
+			return E_FAIL;
 		}
 
 		return _mainWrapper->ClientToScreen(GetTextRectangle(), *prc) ? S_OK : E_FAIL;
@@ -2476,6 +2487,14 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::NotifyFocus(bool focus)
 	{
+		// While focus leaves, the IME can ask for the layout. See GetScreenExt
+		struct FocusLeaving
+		{
+			bool &flag;
+			const bool previous;
+			~FocusLeaving() { flag = previous; }
+		} focusLeaving{ _focusLeaving, _focusLeaving };
+		_focusLeaving = !focus;
 		// Todo: notifyq
 		// NOTE: Removed feature
 		/*if (commandEvents)
