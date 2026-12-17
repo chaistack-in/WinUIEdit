@@ -13,6 +13,120 @@ constexpr hresult XAML_E_NOT_SUPPORTED{ static_cast<int32_t>(0x80131515) };
 
 namespace winrt::WinUIEditor::implementation
 {
+	static bool IsBlank(int32_t character)
+	{
+		return character == ' ' || character == '\t';
+	}
+
+	// Units follow each other without gaps. A word includes the blanks after it, and a line or the last word of a line includes the line break.
+	// The methods below return the same position if there is no next or previous unit, or if the unit is not supported.
+
+	static int64_t NextUnit(Editor const &editor, int64_t position, TextUnit unit)
+	{
+		const auto length{ editor.Length() };
+		if (position >= length)
+		{
+			return length;
+		}
+
+		switch (unit)
+		{
+		case TextUnit::Character:
+			return editor.PositionAfter(position);
+		case TextUnit::Format:
+		case TextUnit::Word:
+		case TextUnit::Line:
+		case TextUnit::Paragraph:
+		{
+			const auto line{ editor.LineFromPosition(position) };
+			const auto nextLine{ line + 1 < editor.LineCount() ? editor.PositionFromLine(line + 1) : length };
+			const auto lineEnd{ editor.GetLineEndPosition(line) };
+			if (unit == TextUnit::Line || unit == TextUnit::Paragraph || position >= lineEnd)
+			{
+				return nextLine;
+			}
+			auto end{ editor.WordEndPosition(position, false) };
+			if (end < lineEnd && IsBlank(editor.GetCharAt(end)))
+			{
+				end = editor.WordEndPosition(end, false);
+			}
+			return end >= lineEnd ? nextLine : end;
+		}
+		case TextUnit::Document:
+			return length;
+		default:
+			return position;
+		}
+	}
+
+	static int64_t PreviousUnit(Editor const &editor, int64_t position, TextUnit unit)
+	{
+		if (position <= 0)
+		{
+			return 0;
+		}
+
+		switch (unit)
+		{
+		case TextUnit::Character:
+			return editor.PositionBefore(position);
+		case TextUnit::Format:
+		case TextUnit::Word:
+		case TextUnit::Line:
+		case TextUnit::Paragraph:
+		{
+			auto line{ editor.LineFromPosition(position) };
+			if (position == editor.PositionFromLine(line))
+			{
+				line--;
+			}
+			const auto lineStart{ editor.PositionFromLine(line) };
+			if (unit == TextUnit::Line || unit == TextUnit::Paragraph)
+			{
+				return lineStart;
+			}
+			auto start{ std::min(position, editor.GetLineEndPosition(line)) };
+			if (start > lineStart && IsBlank(editor.GetCharAt(start - 1)))
+			{
+				start = editor.WordStartPosition(start, false);
+			}
+			return start > lineStart ? std::max(lineStart, editor.WordStartPosition(start, false)) : lineStart;
+		}
+		case TextUnit::Document:
+			return 0;
+		default:
+			return position;
+		}
+	}
+
+	// Start of the unit that contains the position. The end of the text belongs to the last unit
+	static int64_t UnitStart(Editor const &editor, int64_t position, TextUnit unit)
+	{
+		if (position >= editor.Length() && (unit == TextUnit::Character || position == editor.PositionFromLine(editor.LineFromPosition(position))))
+		{
+			return unit == TextUnit::Document ? 0 : position;
+		}
+		return unit == TextUnit::Character
+			? position
+			: PreviousUnit(editor, NextUnit(editor, position, unit), unit);
+	}
+
+	static int64_t MovePosition(Editor const &editor, int64_t position, TextUnit unit, int32_t count, int32_t &moved)
+	{
+		moved = 0;
+		while (moved != count)
+		{
+			const auto next{ count > 0 ? NextUnit(editor, position, unit) : PreviousUnit(editor, position, unit) };
+			if (next == position)
+			{
+				break;
+			}
+			position = next;
+			moved += count > 0 ? 1 : -1;
+		}
+		return position;
+	}
+
 	TextRangeProvider::TextRangeProvider(IRawElementProviderSimple const &peer, Editor const &editor, int64_t rangeStart, int64_t rangeEnd, Rect const &bounds)
 		: _peer{ peer }, _editor{ editor }, _rangeStart{ rangeStart }, _rangeEnd{ rangeEnd }, _bounds{ bounds }
 	{
@@ -50,12 +164,6 @@ namespace winrt::WinUIEditor::implementation
 			_rangeStart = 0;
 			_rangeEnd = editor.Length();
 		}
-		else if (unit == TextUnit::Line || unit == TextUnit::Paragraph)
-		{
-			const auto line{ editor.LineFromPosition(_rangeStart) };
-			_rangeStart = editor.PositionFromLine(line);
-			_rangeEnd = editor.GetLineEndPosition(line);
-		}
 		else if (unit == TextUnit::Page)
 		{
 			const auto firstVisibleLine{ editor.FirstVisibleLine() };
@@ -65,14 +173,10 @@ namespace winrt::WinUIEditor::implementation
 			_rangeStart = editor.PositionFromLine(firstVisibleLine);
 			_rangeEnd = editor.GetLineEndPosition(lastVisibleLine);
 		}
-		else if (unit == TextUnit::Word)
+		else
 		{
-			_rangeStart = editor.WordStartPosition(_rangeStart, false);
-			_rangeEnd = editor.WordEndPosition(_rangeStart, false);
-		}
-		else if (unit == TextUnit::Character)
-		{
-			_rangeEnd = std::min(_rangeStart + 1, editor.Length()); // Todo: Multibyte chars
+			_rangeStart = UnitStart(editor, _rangeStart, unit);
+			_rangeEnd = NextUnit(editor, _rangeStart, unit);
 		}
 	}
 
@@ -148,7 +252,12 @@ namespace winrt::WinUIEditor::implementation
 		const auto lastVisibleLine{ std::min(maxLine, firstVisibleLine + editor.LinesOnScreen()) };
 
 		const auto startLine{ editor.LineFromPosition(_rangeStart) };
-		const auto endLine{ editor.LineFromPosition(_rangeEnd) };
+		auto endLine{ editor.LineFromPosition(_rangeEnd) };
+		if (endLine > startLine && _rangeEnd == editor.PositionFromLine(endLine))
+		{
+			// The range ends with a line break
+			endLine--;
+		}
 
 		const auto top{ std::max(startLine, firstVisibleLine) };
 		const auto end{ std::min(endLine, lastVisibleLine) };
@@ -175,7 +284,7 @@ namespace winrt::WinUIEditor::implementation
 			const auto line{ top + i };
 			const auto pos{ editor.PositionFromLine(line) };
 			const auto xStart{ editor.PointXFromPosition(line == startLine ? _rangeStart : pos) };
-			const auto xEnd{ editor.PointXFromPosition((line == endLine ? _rangeEnd : editor.GetLineEndPosition(line))) };
+			const auto xEnd{ editor.PointXFromPosition(std::min(_rangeEnd, editor.GetLineEndPosition(line))) };
 			const auto textStart{ std::max(margins, xStart) };
 			returnValue[j + 0] = _bounds.X + textStart; // Left
 			returnValue[j + 1] = _bounds.Y + editor.PointYFromPosition(pos); // Top
@@ -222,32 +331,53 @@ namespace winrt::WinUIEditor::implementation
 
 	int32_t TextRangeProvider::Move(TextUnit const &unit, int32_t count)
 	{
-		// Todo: Bounds checking and other units etc. and make sure handling this right
-		if (unit == TextUnit::Character)
+		const auto editor{ _editor.get() };
+		if (!editor)
 		{
-			_rangeStart += count;
-			_rangeEnd += count;
-			return count;
+			throw hresult_error{ E_POINTER };
 		}
 
-		return 0;
+		// Todo: Support pages
+		const auto degenerate{ _rangeStart == _rangeEnd };
+		const auto start{ degenerate ? _rangeStart : UnitStart(editor, _rangeStart, unit) };
+		int32_t moved;
+		auto position{ MovePosition(editor, start, unit, count, moved) };
+		if (!degenerate && moved > 0 && position >= editor.Length()
+			&& (unit == TextUnit::Character || UnitStart(editor, position, unit) != position))
+		{
+			// The end of the text is not the start of a unit, except for an empty last line
+			position = PreviousUnit(editor, position, unit);
+			moved--;
+		}
+		if (moved != 0)
+		{
+			_rangeStart = position;
+			_rangeEnd = degenerate ? position : NextUnit(editor, position, unit);
+		}
+		return moved;
 	}
 
 	int32_t TextRangeProvider::MoveEndpointByUnit(TextPatternRangeEndpoint const &endpoint, TextUnit const &unit, int32_t count)
 	{
-		// Todo: Bounds checking and other units etc.
-		if (endpoint == TextPatternRangeEndpoint::Start && unit == TextUnit::Character)
+		const auto editor{ _editor.get() };
+		if (!editor)
 		{
-			_rangeStart += count;
-			return count;
-		}
-		else if (endpoint == TextPatternRangeEndpoint::End && unit == TextUnit::Character)
-		{
-			_rangeEnd += count;
-			return count;
+			throw hresult_error{ E_POINTER };
 		}
 
-		return 0;
+		// Todo: Support pages
+		int32_t moved;
+		if (endpoint == TextPatternRangeEndpoint::Start)
+		{
+			_rangeStart = MovePosition(editor, _rangeStart, unit, count, moved);
+			_rangeEnd = std::max(_rangeStart, _rangeEnd);
+		}
+		else
+		{
+			_rangeEnd = MovePosition(editor, _rangeEnd, unit, count, moved);
+			_rangeStart = std::min(_rangeStart, _rangeEnd);
+		}
+		return moved;
 	}
 
 	void TextRangeProvider::MoveEndpointByRange(TextPatternRangeEndpoint const &endpoint, ITextRangeProvider const &textRangeProvider, TextPatternRangeEndpoint const &targetEndpoint)
