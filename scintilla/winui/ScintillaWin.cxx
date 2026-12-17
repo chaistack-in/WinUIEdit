@@ -818,8 +818,120 @@ namespace Scintilla::Internal {
 		// Called when IME Window closed
 		// clear IME composition state.
 		view.imeCaretBlockOverride = false;
-		pdoc->TentativeUndo(); // Todo: IME undo support needs work
 		ShowCaretAtCurrentPosition();
+	}
+
+	void ScintillaWinUI::BeginImeEdit()
+	{
+		if (!_imeEditActive)
+		{
+			_imeEditActive = true;
+			_imeEditChanged = false;
+			pdoc->TentativeStart();
+		}
+	}
+
+	void ScintillaWinUI::AbandonImeEdit()
+	{
+		if (_imeEditActive)
+		{
+			_imeEditActive = false;
+			// Not TentativeCommit because that also deletes the redo history
+			pdoc->SetUndoTentative(-1);
+		}
+	}
+
+	void ScintillaWinUI::CommitImeEdit()
+	{
+		if (!_imeEditActive)
+		{
+			return;
+		}
+		if (!_imeEditChanged || pdoc->IsReadOnly() || !pdoc->TentativeActive() || pdoc->UndoCurrent() <= pdoc->UndoTentative())
+		{
+			AbandonImeEdit();
+			return;
+		}
+		_imeEditActive = false;
+
+		// The text store does not need to tell TSF about this because the text and the selection are the same afterwards
+		const auto shouldNotifyTsf{ _shouldNotifyTsf };
+		_shouldNotifyTsf = false;
+		const Selection selection{ sel };
+		const std::string text{ RangeText(_imeEditStart, _imeEditStart + _imeEditNewLength) };
+		pdoc->TentativeUndo();
+		if (text != RangeText(_imeEditStart, _imeEditStart + _imeEditOldLength))
+		{
+			UndoGroup ug(pdoc);
+			pdoc->DeleteChars(_imeEditStart, _imeEditOldLength);
+			pdoc->InsertString(_imeEditStart, text);
+		}
+		sel = selection;
+		_shouldNotifyTsf = shouldNotifyTsf;
+		Redraw();
+	}
+
+	void ScintillaWinUI::NotifyModified(Document *document, DocModification mh, void *userData)
+	{
+		const auto inserted{ FlagSet(mh.modificationType, Scintilla::ModificationFlags::InsertText) };
+		if (_imeEditActive && (inserted || FlagSet(mh.modificationType, Scintilla::ModificationFlags::DeleteText)))
+		{
+			if (!pdoc->IsCollectingUndo() || FlagSet(mh.modificationType, Scintilla::ModificationFlags::Undo | Scintilla::ModificationFlags::Redo))
+			{
+				// The edits can no longer be taken back as a whole
+				AbandonImeEdit();
+			}
+			else
+			{
+				// Extend the changed range so it covers this change
+				const auto oldLength{ inserted ? 0 : mh.length };
+				const auto start{ _imeEditChanged ? std::min(_imeEditStart, mh.position) : mh.position };
+				const auto end{ _imeEditChanged ? std::max(_imeEditStart + _imeEditNewLength, mh.position + oldLength) : mh.position + oldLength };
+				_imeEditOldLength = end - start - (_imeEditChanged ? _imeEditNewLength - _imeEditOldLength : 0);
+				_imeEditNewLength = end - start + (inserted ? mh.length : -mh.length);
+				_imeEditStart = start;
+				_imeEditChanged = true;
+			}
+		}
+
+		__super::NotifyModified(document, mh, userData);
+	}
+
+	void ScintillaWinUI::UpdateCompositionIndicator()
+	{
+		// Indicators are not part of the undo history or the save point
+		const auto previousIndicator{ pdoc->decorations->GetCurrentIndicator() };
+		pdoc->DecorationSetCurrentIndicator(IndicatorInput);
+		pdoc->DecorationFillRange(0, 0, pdoc->Length());
+		winrt::com_ptr<ITfRange> range;
+		if (_compositionView && SUCCEEDED(_compositionView->GetRange(range.put())))
+		{
+			const auto rangeAcp{ range.try_as<ITfRangeACP>() };
+			LONG acpStart;
+			LONG length;
+			if (rangeAcp && SUCCEEDED(rangeAcp->GetExtent(&acpStart, &length)) && length > 0)
+			{
+				const auto start{ AcpToDocPosition(acpStart) };
+				pdoc->DecorationFillRange(start, 1, AcpToDocPosition(acpStart + length) - start);
+			}
+		}
+		pdoc->DecorationSetCurrentIndicator(previousIndicator);
+	}
+
+	void ScintillaWinUI::TerminateComposition()
+	{
+		if (!_composing)
+		{
+			return;
+		}
+		if (_tfContext && _lock == NONE)
+		{
+			if (const auto services{ _tfContext.try_as<ITfContextOwnerCompositionServices>() })
+			{
+				services->TerminateComposition(nullptr); // Calls OnEndComposition
+			}
+		}
+		OnEndComposition(nullptr); // Does nothing if the composition already ended
 	}
 
 	void ScintillaWinUI::CharacterReceived(char16_t character)
@@ -861,6 +973,9 @@ namespace Scintilla::Internal {
 	// Todo: conflated with the incorrectly spelled version
 	void ScintillaWinUI::Finalize()
 	{
+		_composing = false;
+		_compositionView = nullptr;
+		AbandonImeEdit(); // The document could outlive this editor
 		ScintillaBase::Finalise();
 		StopTimers();
 		SetIdle(false);
@@ -1180,6 +1295,7 @@ namespace Scintilla::Internal {
 			if (dwLockFlags & (TS_LF_READWRITE & ~TS_LF_READ))
 			{
 				ImeEndComposition();
+				BeginImeEdit(); // Some IMEs insert text before they start a composition
 			}
 
 			// Lock it and give it to the manager.
@@ -1192,7 +1308,20 @@ namespace Scintilla::Internal {
 				// Grant the pending async read/write lock if there's one.
 				_lock = _lockAsync;
 				_lockAsync = NONE;
+				if (_lock == READWRITE)
+				{
+					BeginImeEdit();
+				}
 				_tfTextStoreACPSink->OnLockGranted(_lock);
+			}
+
+			if (_composing)
+			{
+				UpdateCompositionIndicator();
+			}
+			else
+			{
+				AbandonImeEdit();
 			}
 
 			_multiInsert = 0;
@@ -1895,7 +2024,17 @@ namespace Scintilla::Internal {
 #ifdef EnableTsfDebugMessages
 		DebugOut(L"OnEndComposition\n");
 #endif
-		//ImeEndComposition(); // Todo: Maybe
+		if (_composing)
+		{
+			_composing = false;
+			_compositionView = nullptr;
+			UpdateCompositionIndicator();
+			CommitImeEdit();
+			if (_lock == READWRITE)
+			{
+				BeginImeEdit(); // Another composition can start under the same lock
+			}
+		}
 		return S_OK;
 	}
 
@@ -1909,6 +2048,10 @@ namespace Scintilla::Internal {
 			*pfOk = TRUE;
 		}
 		//view.imeCaretBlockOverride = true;
+		_composing = true;
+		_compositionView.copy_from(pComposition);
+		vs.indicators[IndicatorInput] = Indicator(IndicatorStyle::CompositionThin, vs.styles[STYLE_DEFAULT].fore);
+		BeginImeEdit();
 		return S_OK;
 	}
 
@@ -1917,6 +2060,7 @@ namespace Scintilla::Internal {
 #ifdef EnableTsfDebugMessages
 		DebugOut(L"OnUpdateComposition\n");
 #endif
+		// The range is read when the lock is released. See RequestLock
 		return S_OK;
 	}
 
@@ -2353,6 +2497,10 @@ namespace Scintilla::Internal {
 		}
 		else if (_tfThreadManager)
 		{
+			if (!focus)
+			{
+				TerminateComposition();
+			}
 			winrt::check_hresult(_tfThreadManager->SetFocus(focus ? _tfDocumentManager.get() : nullptr));
 		}
 		Editor::NotifyFocus(focus);
@@ -3161,6 +3309,9 @@ namespace Scintilla::Internal {
 	// We need to tell TSF the document has changed here because no modified event is sent
 	sptr_t ScintillaWinUI::OnSetDocPointer(uptr_t wParam, sptr_t lParam)
 	{
+		TerminateComposition();
+		AbandonImeEdit();
+
 		const auto oldLen{ DocPositionToAcp(pdoc->Length()) };
 		
 		const auto ret{ __super::WndProc(Message::SetDocPointer, wParam, lParam) };

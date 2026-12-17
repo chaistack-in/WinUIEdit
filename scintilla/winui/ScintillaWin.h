@@ -149,6 +149,21 @@ namespace Scintilla::Internal {
 		Sci::Position _multiInsert{ 0 };
 		Sci::Position _multiCorrect{ 0 };
 
+		// IME composition. While one is open its edits are tentative. When it ends they are replaced by one edit.
+		bool _composing{ false };
+		winrt::com_ptr<ITfCompositionView> _compositionView{ nullptr };
+		bool _imeEditActive{ false };
+		bool _imeEditChanged{ false };
+		Sci::Position _imeEditStart{ 0 };
+		Sci::Position _imeEditOldLength{ 0 };
+		Sci::Position _imeEditNewLength{ 0 };
+		void BeginImeEdit();
+		void AbandonImeEdit();
+		void CommitImeEdit();
+		void UpdateCompositionIndicator();
+		void TerminateComposition();
+		void NotifyModified(Document *document, DocModification mh, void *userData) override;
+
 		// WinUI Todo: These two values should be updated to use the Windows setting
 		unsigned int linesPerScroll{ 3 };	///< Intellimouse support
 		unsigned int charsPerScroll{ 3 };	///< Intellimouse support
